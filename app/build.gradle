@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.example.imageprocessor'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.example.imageprocessor"
+        minSdk 26
+        targetSdk 28
+        versionCode 1
+        versionName "1.0"
+        ndk {
+            abiFilters 'armeabi-v7a'
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            // Release is signed with AGP's auto-generated debug keystore.
+            // No manual key/keystore input — AGP creates ~/.android/debug.keystore
+            // on the build machine (GitHub Actions runner included).
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    // No external dependencies — uses only the Android framework Bitmap/BitmapFactory.
+}
