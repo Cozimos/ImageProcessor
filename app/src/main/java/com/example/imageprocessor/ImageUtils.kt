@@ -1,396 +1,621 @@
 
 package com.example.imageprocessor
 
-import android.app.Activity
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
-import android.os.Bundle
-import android.view.View
-import android.view.ViewGroup
-import android.widget.*
+import java.io.InputStream
 import java.io.OutputStream
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 
-class MainActivity : Activity() {
+/**
+ * Lightweight Android image-processing pipeline.
+ *
+ * - No external image libraries.
+ * - Decodes with ARGB_8888.
+ * - Crops before resizing.
+ * - Uses filtered bitmap scaling.
+ * - Optional row-based sharpening.
+ * - Limits decoded pixel count.
+ *
+ * Intended for Android 8+ and low-memory devices.
+ */
+object ImageUtils {
 
-    private var inputUri: Uri? = null
-    private var previewBitmap: Bitmap? = null
+    data class Crop(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int
+    )
 
-    private lateinit var cropView: CropView
-    private lateinit var status: TextView
-    private lateinit var maxWidth: EditText
-    private lateinit var maxHeight: EditText
-    private lateinit var quality: EditText
-    private lateinit var format: EditText
+    /**
+     * Processes an image.
+     *
+     * Crop coordinates refer to the original decoded bitmap,
+     * before resizing.
+     *
+     * The returned bitmap belongs to the caller.
+     * The caller must recycle it when finished.
+     */
+    fun process(
+        input: InputStream,
+        crop: Crop?,
+        maxWidth: Int,
+        maxHeight: Int,
+        maxPixels: Long = 12_000_000L,
+        sharpen: Float = 0.0f
+    ): Bitmap {
 
-    companion object {
-        private const val PICK_IMAGE = 10
-        private const val SAVE_IMAGE = 11
-        private const val PREVIEW_LIMIT = 1400
-        private const val MAX_PIXELS = 12_000_000L
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        val page = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(16, 16, 16, 20)
+        require(maxWidth > 0 && maxHeight > 0) {
+            "Invalid output dimensions."
         }
 
-        val scroll = ScrollView(this)
-        scroll.addView(page)
-        setContentView(scroll)
-
-        page.addView(TextView(this).apply {
-            text = "Image Processor"
-            textSize = 24f
-        })
-
-        page.addView(TextView(this).apply {
-            text = "Select an image and adjust the crop directly."
-            textSize = 14f
-        })
-
-        addButton(page, "Choose image") {
-            chooseImage()
+        require(maxPixels > 0L) {
+            "Invalid pixel limit."
         }
 
-        cropView = CropView(this).apply {
-            setBackgroundColor(0xFF202020.toInt())
+        // Keep the compressed bytes for bounds decoding and final decoding.
+        // This avoids relying on InputStream.reset(), which many streams
+        // do not support.
+        val bytes = input.readBytes()
+
+        require(bytes.isNotEmpty()) {
+            "Empty image."
         }
 
-        page.addView(
-            cropView,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(380)
-            ).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(12)
-            }
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+
+        BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            bounds
         )
 
-        page.addView(TextView(this).apply {
-            text = "Crop aspect ratio"
-            textSize = 16f
-        })
+        val sourceW = bounds.outWidth
+        val sourceH = bounds.outHeight
 
-        val ratios = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        require(sourceW > 0 && sourceH > 0) {
+            "Unsupported or invalid image."
         }
 
-        val ratioOptions = listOf(
-            "Free" to 0f,
-            "1:1" to 1f,
-            "4:3" to 4f / 3f,
-            "16:9" to 16f / 9f,
-            "3:2" to 3f / 2f
+        if (crop != null) {
+            validateCrop(crop, sourceW, sourceH)
+        }
+
+        val regionW = crop?.width ?: sourceW
+        val regionH = crop?.height ?: sourceH
+
+        val sample = calculateSample(
+            sourceW = sourceW,
+            sourceH = sourceH,
+            regionW = regionW,
+            regionH = regionH,
+            targetW = maxWidth,
+            targetH = maxHeight,
+            maxPixels = maxPixels
         )
 
-        ratioOptions.forEach { (label, ratio) ->
-            ratios.addView(Button(this).apply {
-                text = label
-                textSize = 11f
-                setPadding(2, 2, 2, 2)
-                setOnClickListener {
-                    cropView.setAspectRatio(ratio)
-                }
-            }, LinearLayout.LayoutParams(
-                0,
-                dp(48),
-                1f
-            ))
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inMutable = true
         }
 
-        page.addView(ratios)
-
-        addButton(page, "Reset crop") {
-            cropView.resetCrop()
-        }
-
-        maxWidth = field(page, "Maximum width (px)", "1600")
-        maxHeight = field(page, "Maximum height (px)", "1600")
-
-        quality = field(page, "JPEG / WebP quality (1-100)", "88")
-        format = field(page, "Output format: JPEG, WEBP or PNG", "JPEG")
-
-        status = TextView(this).apply {
-            text = "No image selected."
-            textSize = 14f
-            setPadding(0, dp(12), 0, dp(12))
-        }
-
-        page.addView(status)
-
-        addButton(page, "Process and save image") {
-            createOutput()
-        }
-    }
-
-    private fun dp(value: Int): Int {
-        return (value * resources.displayMetrics.density).toInt()
-    }
-
-    private fun field(
-        parent: LinearLayout,
-        hintText: String,
-        initial: String
-    ): EditText {
-        val edit = EditText(this).apply {
-            hint = hintText
-            setSingleLine(true)
-            setText(initial)
-            textSize = 15f
-        }
-
-        parent.addView(
-            edit,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+        var bitmap = BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            options
+        ) ?: throw IllegalArgumentException(
+            "Could not decode image."
         )
 
-        return edit
-    }
+        try {
+            // Crop coordinates are converted from original image
+            // coordinates into the sampled bitmap's coordinates.
+            if (crop != null) {
 
-    private fun addButton(
-        parent: LinearLayout,
-        label: String,
-        action: () -> Unit
-    ) {
-        parent.addView(Button(this).apply {
-            text = label
-            setOnClickListener { action() }
-        }, ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT)
-    }
+                val left = crop.x / sample
+                val top = crop.y / sample
 
-    private fun chooseImage() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+                val right = ceil(
+                    (crop.x.toDouble() + crop.width) / sample
+                ).toInt().coerceAtMost(bitmap.width)
 
-        startActivityForResult(intent, PICK_IMAGE)
-    }
+                val bottom = ceil(
+                    (crop.y.toDouble() + crop.height) / sample
+                ).toInt().coerceAtMost(bitmap.height)
 
-    private fun loadPreview(uri: Uri) {
-        status.text = "Loading image..."
-
-        Thread {
-            try {
-                val bounds = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
-                }
-
-                contentResolver.openInputStream(uri).use {
-                    requireNotNull(it)
-                    BitmapFactory.decodeStream(it, null, bounds)
-                }
-
-                require(bounds.outWidth > 0 && bounds.outHeight > 0) {
-                    "Invalid image."
-                }
-
-                var sample = 1
-
-                while (
-                    bounds.outWidth / (sample * 2) >= PREVIEW_LIMIT &&
-                    bounds.outHeight / (sample * 2) >= PREVIEW_LIMIT
+                require(
+                    left >= 0 &&
+                    top >= 0 &&
+                    right > left &&
+                    bottom > top
                 ) {
-                    sample *= 2
+                    "Crop outside decoded image."
                 }
 
-                val options = BitmapFactory.Options().apply {
-                    inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
+                val cropped = Bitmap.createBitmap(
+                    bitmap,
+                    left,
+                    top,
+                    right - left,
+                    bottom - top
+                )
 
-                val bitmap = contentResolver.openInputStream(uri).use {
-                    requireNotNull(it)
-                    BitmapFactory.decodeStream(it, null, options)
-                } ?: throw IllegalArgumentException("Cannot decode image.")
-
-                runOnUiThread {
-                    previewBitmap?.recycle()
-                    previewBitmap = bitmap
-
-                    cropView.setImage(
-                        bitmap,
-                        bounds.outWidth,
-                        bounds.outHeight
-                    )
-
-                    cropView.resetCrop()
-
-                    status.text =
-                        "Image: ${bounds.outWidth} × ${bounds.outHeight}"
-                }
-
-            } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = "Preview error: ${e.message}"
-                    toast("Could not load image.")
+                if (cropped !== bitmap) {
+                    bitmap.recycle()
+                    bitmap = cropped
                 }
             }
-        }.start()
-    }
 
-    private fun createOutput() {
-        if (inputUri == null || previewBitmap == null) {
-            toast("Choose an image first.")
-            return
-        }
-
-        val ext = when (format.text.toString().trim().uppercase()) {
-            "PNG" -> "png"
-            "WEBP" -> "webp"
-            else -> "jpg"
-        }
-
-        val mime = when (ext) {
-            "png" -> "image/png"
-            "webp" -> "image/webp"
-            else -> "image/jpeg"
-        }
-
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = mime
-            putExtra(
-                Intent.EXTRA_TITLE,
-                "processed_image.$ext"
+            // Fit inside the requested dimensions without distortion.
+            // Images are never enlarged.
+            val scale = min(
+                1.0,
+                min(
+                    maxWidth.toDouble() / bitmap.width,
+                    maxHeight.toDouble() / bitmap.height
+                )
             )
-        }
 
-        startActivityForResult(intent, SAVE_IMAGE)
+            val outputW = max(
+                1,
+                (bitmap.width * scale).toInt()
+            )
+
+            val outputH = max(
+                1,
+                (bitmap.height * scale).toInt()
+            )
+
+            val resized =
+                if (
+                    outputW != bitmap.width ||
+                    outputH != bitmap.height
+                ) {
+                    Bitmap.createScaledBitmap(
+                        bitmap,
+                        outputW,
+                        outputH,
+                        true
+                    )
+                } else {
+                    bitmap
+                }
+
+            if (resized !== bitmap) {
+                bitmap.recycle()
+                bitmap = resized
+            }
+
+            // Sharpening is optional. It is disabled by default
+            // to reduce processing time and memory pressure.
+            if (sharpen > 0f) {
+                if (!bitmap.isMutable) {
+                    val mutable = bitmap.copy(
+                        Bitmap.Config.ARGB_8888,
+                        true
+                    ) ?: throw IllegalStateException(
+                        "Could not create mutable bitmap."
+                    )
+
+                    bitmap.recycle()
+                    bitmap = mutable
+                }
+
+                unsharpMask(
+                    bitmap,
+                    sharpen.coerceIn(0f, 1f)
+                )
+            }
+
+            return bitmap
+
+        } catch (e: Exception) {
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            throw e
+        }
     }
 
-    @Deprecated("Uses platform activity result API for Android 8 compatibility")
-    override fun onActivityResult(
-        requestCode: Int,
-        resultCode: Int,
-        data: Intent?
+    private fun validateCrop(
+        crop: Crop,
+        sourceW: Int,
+        sourceH: Int
     ) {
-        super.onActivityResult(requestCode, resultCode, data)
-
-        if (resultCode != RESULT_OK || data?.data == null) return
-
-        when (requestCode) {
-            PICK_IMAGE -> {
-                val uri = data.data!!
-                inputUri = uri
-
-                try {
-                    contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                } catch (_: Exception) {
-                }
-
-                loadPreview(uri)
-            }
-
-            SAVE_IMAGE -> {
-                processTo(data.data!!)
-            }
-        }
-    }
-
-    private fun processTo(destination: Uri) {
-        val source = inputUri ?: return
-
-        val crop = cropView.getCrop()
-
-        val w = maxWidth.text.toString()
-            .toIntOrNull()?.coerceIn(1, 12000) ?: 1600
-
-        val h = maxHeight.text.toString()
-            .toIntOrNull()?.coerceIn(1, 12000) ?: 1600
-
-        val q = quality.text.toString()
-            .toIntOrNull()?.coerceIn(1, 100) ?: 88
-
-        val outputFormat = when (
-            format.text.toString().trim().uppercase()
+        require(
+            crop.x >= 0 &&
+            crop.y >= 0 &&
+            crop.width > 0 &&
+            crop.height > 0 &&
+            crop.x.toLong() + crop.width <= sourceW.toLong() &&
+            crop.y.toLong() + crop.height <= sourceH.toLong()
         ) {
-            "PNG" -> Bitmap.CompressFormat.PNG
-            "WEBP" -> Bitmap.CompressFormat.WEBP
-            else -> Bitmap.CompressFormat.JPEG
+            "Invalid crop rectangle."
+        }
+    }
+
+    /**
+     * Chooses a power-of-two decode sample.
+     *
+     * Sampling is limited by the output resolution so that
+     * unnecessary source pixels are not decoded.
+     *
+     * maxPixels can force additional sampling when the source
+     * image is exceptionally large.
+     */
+    private fun calculateSample(
+        sourceW: Int,
+        sourceH: Int,
+        regionW: Int,
+        regionH: Int,
+        targetW: Int,
+        targetH: Int,
+        maxPixels: Long
+    ): Int {
+
+        val outputScale = min(
+            1.0,
+            min(
+                targetW.toDouble() / regionW,
+                targetH.toDouble() / regionH
+            )
+        )
+
+        val maximumUsefulSample = max(
+            1,
+            (1.0 / outputScale).toInt()
+        )
+
+        var sample = 1
+
+        // Do not decode much more detail than the output needs.
+        while (
+            sample <= Int.MAX_VALUE / 2 &&
+            sample * 2 <= maximumUsefulSample
+        ) {
+            sample *= 2
         }
 
-        status.text = "Processing..."
+        // Enforce the decoded pixel budget.
+        while (sample <= Int.MAX_VALUE / 2) {
 
-        Thread {
-            try {
-                contentResolver.openInputStream(source).use { input ->
-                    requireNotNull(input) {
-                        "Cannot open source image."
-                    }
+            val decodedW = max(
+                1L,
+                sourceW.toLong() / sample
+            )
 
-                    val result = ImageUtils.process(
-                        input,
-                        crop,
-                        w,
-                        h,
-                        MAX_PIXELS
+            val decodedH = max(
+                1L,
+                sourceH.toLong() / sample
+            )
+
+            val decodedPixels = decodedW * decodedH
+
+            if (decodedPixels <= maxPixels) {
+                break
+            }
+
+            sample *= 2
+        }
+
+        return sample
+    }
+
+    /**
+     * In-place 3x3 Gaussian unsharp mask.
+     *
+     * Uses scanlines instead of allocating two full-image
+     * IntArrays. This greatly reduces temporary memory usage.
+     *
+     * The original image is modified.
+     */
+    private fun unsharpMask(
+        bitmap: Bitmap,
+        strength: Float,
+        threshold: Int = 4
+    ) {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        if (width <= 0 || height <= 0) return
+
+        val top = IntArray(width)
+        val middle = IntArray(width)
+        val bottom = IntArray(width)
+
+        val pendingOutput = IntArray(width)
+        val currentOutput = IntArray(width)
+
+        for (y in 0 until height) {
+
+            val topY = max(0, y - 1)
+            val bottomY = min(height - 1, y + 1)
+
+            // Read all original rows before overwriting any row.
+            bitmap.getPixels(
+                top, 0, width,
+                0, topY, width, 1
+            )
+
+            bitmap.getPixels(
+                middle, 0, width,
+                0, y, width, 1
+            )
+
+            bitmap.getPixels(
+                bottom, 0, width,
+                0, bottomY, width, 1
+            )
+
+            for (x in 0 until width) {
+
+                val xm = max(0, x - 1)
+                val xp = min(width - 1, x + 1)
+
+                val c = middle[x]
+
+                val r = (c shr 16) and 255
+                val g = (c shr 8) and 255
+                val b = c and 255
+
+                val blurR = (
+                    ((top[xm] shr 16) and 255) +
+                    2 * ((top[x] shr 16) and 255) +
+                    ((top[xp] shr 16) and 255) +
+                    2 * ((middle[xm] shr 16) and 255) +
+                    4 * r +
+                    2 * ((middle[xp] shr 16) and 255) +
+                    ((bottom[xm] shr 16) and 255) +
+                    2 * ((bottom[x] shr 16) and 255) +
+                    ((bottom[xp] shr 16) and 255)
+                ) / 16
+
+                val blurG = (
+                    ((top[xm] shr 8) and 255) +
+                    2 * ((top[x] shr 8) and 255) +
+                    ((top[xp] shr 8) and 255) +
+                    2 * ((middle[xm] shr 8) and 255) +
+                    4 * g +
+                    2 * ((middle[xp] shr 8) and 255) +
+                    ((bottom[xm] shr 8) and 255) +
+                    2 * ((bottom[x] shr 8) and 255) +
+                    ((bottom[xp] shr 8) and 255)
+                ) / 16
+
+                val blurB = (
+                    (top[xm] and 255) +
+                    2 * (top[x] and 255) +
+                    (top[xp] and 255) +
+                    2 * (middle[xm] and 255) +
+                    4 * b +
+                    2 * (middle[xp] and 255) +
+                    (bottom[xm] and 255) +
+                    2 * (bottom[x] and 255) +
+                    (bottom[xp] and 255)
+                ) / 16
+
+                val difference = max(
+                    abs(r - blurR),
+                    max(
+                        abs(g - blurG),
+                        abs(b - blurB)
+                    )
+                )
+
+                if (difference < threshold) {
+                    currentOutput[x] = c
+                    continue
+                }
+
+                val nr = (
+                    r + strength * (r - blurR)
+                ).toInt().coerceIn(0, 255)
+
+                val ng = (
+                    g + strength * (g - blurG)
+                ).toInt().coerceIn(0, 255)
+
+                val nb = (
+                    b + strength * (b - blurB)
+                ).toInt().coerceIn(0, 255)
+
+                currentOutput[x] =
+                    (c and -0x1000000) or
+                    (nr shl 16) or
+                    (ng shl 8) or nb
+            }
+
+            // Delay writing by one row. The next iteration still
+            // needs the original previous row for its blur.
+            if (y > 0) {
+                bitmap.setPixels(
+                    pendingOutput,
+                    0,
+                    width,
+                    0,
+                    y - 1,
+                    width,
+                    1
+                )
+            }
+
+            // Swap row buffers.
+            for (x in 0 until width) {
+                pendingOutput[x] = currentOutput[x]
+            }
+        }
+
+        // Write the final row.
+        bitmap.setPixels(
+            pendingOutput,
+            0,
+            width,
+            0,
+            height - 1,
+            width,
+            1
+        )
+    }
+
+    /**
+     * Writes the processed bitmap.
+     *
+     * JPEG does not preserve transparency.
+     * Use PNG or WEBP when transparency matters.
+     */
+    fun write(
+        bitmap: Bitmap,
+        output: OutputStream,
+        format: Bitmap.CompressFormat =
+            Bitmap.CompressFormat.JPEG,
+        quality: Int = 88
+    ): Boolean {
+
+        return bitmap.compress(
+            format,
+            quality.coerceIn(1, 100),
+            output
+        ).also {
+            output.flush()
+        }
+    }
+
+    fun cropImage(
+        bitmap: Bitmap,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int
+    ): Bitmap {
+
+        require(
+            x >= 0 &&
+            y >= 0 &&
+            width > 0 &&
+            height > 0 &&
+            x.toLong() + width <= bitmap.width.toLong() &&
+            y.toLong() + height <= bitmap.height.toLong()
+        ) {
+            "Invalid crop rectangle."
+        }
+
+        return Bitmap.createBitmap(
+            bitmap,
+            x,
+            y,
+            width,
+            height
+        )
+    }
+
+    /**
+     * Resizes an existing bitmap without enlarging it.
+     *
+     * If no resize is needed, the original bitmap is returned.
+     * The caller must not assume the returned bitmap is a copy.
+     */
+    fun resizeImage(
+        bitmap: Bitmap,
+        maxWidth: Int,
+        maxHeight: Int,
+        sharpen: Float = 0.0f
+    ): Bitmap {
+
+        require(maxWidth > 0 && maxHeight > 0) {
+            "Invalid output dimensions."
+        }
+
+        val scale = min(
+            1.0,
+            min(
+                maxWidth.toDouble() / bitmap.width,
+                maxHeight.toDouble() / bitmap.height
+            )
+        )
+
+        val width = max(
+            1,
+            (bitmap.width * scale).toInt()
+        )
+
+        val height = max(
+            1,
+            (bitmap.height * scale).toInt()
+        )
+
+        if (
+            width == bitmap.width &&
+            height == bitmap.height
+        ) {
+            if (sharpen > 0f) {
+                if (!bitmap.isMutable) {
+                    val mutable = bitmap.copy(
+                        Bitmap.Config.ARGB_8888,
+                        true
+                    ) ?: throw IllegalStateException(
+                        "Could not create mutable bitmap."
                     )
 
-                    try {
-                        contentResolver.openOutputStream(
-                            destination,
-                            "w"
-                        ).use { output ->
-                            requireNotNull(output) {
-                                "Cannot create output."
-                            }
+                    unsharpMask(
+                        mutable,
+                        sharpen.coerceIn(0f, 1f)
+                    )
 
-                            check(
-                                ImageUtils.write(
-                                    result,
-                                    output,
-                                    outputFormat,
-                                    q
-                                )
-                            ) {
-                                "Image encoding failed."
-                            }
-                        }
-                    } finally {
-                        result.recycle()
-                    }
+                    return mutable
                 }
 
-                runOnUiThread {
-                    status.text = "Saved successfully."
-                    toast("Image saved.")
-                }
-
-            } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = "Error: ${e.message}"
-                    toast("Processing failed.")
-                }
+                unsharpMask(
+                    bitmap,
+                    sharpen.coerceIn(0f, 1f)
+                )
             }
-        }.start()
-    }
 
-    private fun toast(message: String) {
-        Toast.makeText(
-            this,
-            message,
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    override fun onDestroy() {
-        previewBitmap?.let {
-            if (!it.isRecycled) it.recycle()
+            return bitmap
         }
-        super.onDestroy()
+
+        val resized = Bitmap.createScaledBitmap(
+            bitmap,
+            width,
+            height,
+            true
+        )
+
+        if (sharpen <= 0f) {
+            return resized
+        }
+
+        val mutable = if (resized.isMutable) {
+            resized
+        } else {
+            resized.copy(
+                Bitmap.Config.ARGB_8888,
+                true
+            ) ?: throw IllegalStateException(
+                "Could not create mutable bitmap."
+            ).also {
+                if (resized !== bitmap) resized.recycle()
+            }
+        }
+
+        if (mutable !== resized && resized !== bitmap) {
+            resized.recycle()
+        }
+
+        unsharpMask(
+            mutable,
+            sharpen.coerceIn(0f, 1f)
+        )
+
+        return mutable
     }
 }
